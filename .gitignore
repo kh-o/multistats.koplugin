@@ -1,0 +1,6 @@
+dist/
+*.zip
+luacov.*
+.luarocks/
+lua_modules/
+.DS_Store
