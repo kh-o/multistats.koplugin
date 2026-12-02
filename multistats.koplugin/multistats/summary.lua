@@ -99,11 +99,71 @@ function Summary.build(input)
     }
 end
 
+local function str(v, fallback)
+    if type(v) == "string" and v ~= "" then return v end
+    if type(v) == "number" then return tostring(v) end
+    return fallback
+end
+
+local function num(v)
+    v = tonumber(v)
+    if v and v == v and v ~= math.huge and v ~= -math.huge then return v end
+end
+
+--- Returns a cleaned copy of a received summary, safe for the viewer:
+--- strings are strings, numbers are numbers, bad rows are dropped.
+--- Returns nil when the envelope itself is unusable.
+function Summary.normalize(t)
+    if not Summary.isValid(t) then return nil end
+    local out = {
+        schema = t.schema,
+        id = t.id,
+        name = str(t.name, t.id),
+        generated_at = num(t.generated_at),
+        tz_offset_min = num(t.tz_offset_min) or 0,
+        plugin_version = str(t.plugin_version),
+        totals = {},
+        streak = {},
+        daily = {},
+        books = {},
+    }
+    if type(t.totals) == "table" then
+        out.totals.all_time_sec = num(t.totals.all_time_sec)
+        out.totals.books = num(t.totals.books)
+    end
+    if type(t.streak) == "table" then
+        out.streak.days = num(t.streak.days)
+        out.streak.last_day = str(t.streak.last_day)
+    end
+    if type(t.daily) == "table" then
+        for _, row in ipairs(t.daily) do
+            if type(row) == "table" and type(row[1]) == "string" and num(row[2]) then
+                out.daily[#out.daily + 1] = { row[1], num(row[2]) }
+            end
+        end
+    end
+    if type(t.books) == "table" then
+        for _, b in ipairs(t.books) do
+            if type(b) == "table" then
+                local p = num(b.progress)
+                out.books[#out.books + 1] = {
+                    title = str(b.title, "Untitled"),
+                    authors = str(b.authors),
+                    progress = p and math.floor(math.max(0, math.min(100, p))) or nil,
+                    read_sec = num(b.read_sec),
+                    last_read = num(b.last_read) or 0,
+                }
+            end
+        end
+    end
+    return out
+end
+
 --- Checks that a decoded file looks like a summary we can show.
 function Summary.isValid(t)
     return type(t) == "table"
         and t.schema == Summary.SCHEMA
-        and type(t.id) == "string"
+        and type(t.id) == "string" and t.id ~= ""
         and type(t.generated_at) == "number"
 end
 

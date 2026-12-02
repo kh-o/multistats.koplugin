@@ -46,7 +46,13 @@ local function fakeServer()
             local path = json.decode(req.headers["Dropbox-API-Arg"]).path:sub(2)
             if not srv.files[path] then return 409, '{"error_summary":"path/not_found/"}' end
             return 200, srv.files[path]
+        elseif req.url:match("files/delete_v2") then
+            local path = json.decode(req.body).path:sub(2)
+            if not srv.files[path] then return 409, '{"error_summary":"path_lookup/not_found/"}' end
+            srv.files[path] = nil
+            return 200, "{}"
         elseif req.url:match("files/upload") then
+            if srv.upload_409 then return 409, srv.upload_409 end
             local arg = json.decode(req.headers["Dropbox-API-Arg"])
             local path = arg.path:sub(2)
             if arg.mode == "add" and srv.files[path] then return 409, '{"error_summary":"path/conflict/"}' end
@@ -117,6 +123,35 @@ describe("dropbox client", function()
         assert.equal(5, #names)
     end)
 
+    it("maps a 401 that survives a fresh token to auth", function()
+        local srv = fakeServer()
+        local d = client(srv)
+        local orig = srv.request
+        srv.request = function(req)
+            if req.url:match("oauth2") then return orig(req) end
+            return 401, "{}"
+        end
+        d.request = srv.request
+        local _, err = d:list()
+        assert.equal("auth", err)
+    end)
+
+    it("only treats path/conflict as a name conflict", function()
+        local srv = fakeServer()
+        srv.upload_409 = '{"error_summary":"path/insufficient_space/.."}'
+        local _, err = client(srv):upload("a.json", "{}", "add")
+        assert.equal("dropbox_path/insufficient_space/", err)
+    end)
+
+    it("deletes files and treats a missing one as done", function()
+        local srv = fakeServer()
+        srv.files["old.json"] = "{}"
+        local d = client(srv)
+        assert.is_true(d:delete("old.json"))
+        assert.is_nil(srv.files["old.json"])
+        assert.is_true(d:delete("old.json"))
+    end)
+
     it("returns not_found for a missing file", function()
         local _, err = client(fakeServer()):download("ghost.json")
         assert.equal("not_found", err)
@@ -140,7 +175,7 @@ local function memFs()
         files = files,
         read = function(p) return files[p] end,
         write = function(p, s) files[p] = s return true end,
-        remove = function(p) files[p] = nil end,
+        remove = function(p) files[p] = nil return true end,
         mkdir = function() end,
     }
 end
@@ -248,6 +283,58 @@ describe("sync", function()
         local s = newSync(fakeServer(), store)
         assert.is_false(s:shouldAuto(NOW + 60))
         assert.is_true(s:shouldAuto(NOW + 15 * 60))
+    end)
+
+    it("removes the old file after a rename and never lists it as a friend", function()
+        local srv = fakeServer()
+        srv.files["alex.json"] = friendFile("alex", "Alex")
+        local store = memStore({ dropbox = CREDS, id = "alexander", name = "Alexander", old_id = "alex" })
+        local s = newSync(srv, store)
+        local r = s:run()
+        assert.is_true(r.ok)
+        assert.equal(0, r.friends)
+        assert.is_nil(srv.files["alex.json"])
+        assert.is_not_nil(srv.files["alexander.json"])
+        assert.is_nil(store.data.old_id)
+    end)
+
+    it("stops downloading at the first network failure", function()
+        local srv = fakeServer()
+        for i = 1, 5 do srv.files["f" .. i .. ".json"] = friendFile("f" .. i, "F") end
+        local store = memStore({ dropbox = CREDS, id = "alex", name = "Alex", claimed = true })
+        local s = newSync(srv, store)
+        local orig, downloads = srv.request, 0
+        srv.request = function(req)
+            if req.url:match("download") then
+                downloads = downloads + 1
+                return nil
+            end
+            return orig(req)
+        end
+        local r = s:run()
+        assert.equal("offline", r.err)
+        assert.equal(1, downloads)
+    end)
+
+    it("cleans up malformed friend files before showing them", function()
+        local srv = fakeServer()
+        srv.files["odd.json"] = json.encode({ schema = 1, id = "odd", name = 42, generated_at = NOW,
+            books = { "junk", { title = { "x" }, authors = {}, progress = "abc" }, { title = "Ok", progress = 250 } },
+            daily = { "bad", { 1, 2 }, { "2026-12-02", "60" } }, streak = "no", totals = 5 })
+        local store = memStore({ dropbox = CREDS, id = "alex", name = "Alex" })
+        local s = newSync(srv, store)
+        assert.is_true(s:run().ok)
+        local f = s:loadCached()[1]
+        assert.equal("42", f.name)
+        assert.equal(2, #f.books)
+        assert.equal("Untitled", f.books[1].title)
+        assert.is_nil(f.books[1].authors)
+        assert.is_nil(f.books[1].progress)
+        assert.equal(100, f.books[2].progress)
+        assert.same({ { "2026-12-02", 60 } }, f.daily)
+        local View = require("multistats/view")
+        local v = View.derive(f, NOW)
+        assert.equal(60, v.today_sec)
     end)
 
     it("imports the setup file and deletes it only after saving", function()

@@ -24,13 +24,28 @@ UIManager:scheduleIn(2, function()
         ms:showMine()
     elseif action == "friends" then
         ms:showFriends()
+    elseif action == "reader" then
+        -- open and close a book: auto sync should run a few seconds after closing
+        ms.store:set("last_attempt", 0)
+        local book = os.getenv("MS_BOOK")
+        require("apps/reader/readerui"):showReader(book)
+        UIManager:scheduleIn(4, function()
+            local ReaderUI = require("apps/reader/readerui")
+            if ReaderUI.instance then ReaderUI.instance:onClose() end
+        end)
+        UIManager:scheduleIn(14, function()
+            print("MSDEV: last_attempt", ms.store:get("last_attempt"))
+            UIManager:quit()
+        end)
+        return
     elseif action == "menu" then
         ui.menu:onShowMenu(3) -- tools tab
     end
     UIManager:scheduleIn(2, function()
         snap("p1")
-        if ms.view and #ms.view.pages > 1 then
-            ms.view:onNextPage()
+        local view = ms:getView()
+        if view and #view.pages > 1 then
+            view:onNextPage()
             UIManager:scheduleIn(1, function()
                 snap("p2")
                 UIManager:quit()

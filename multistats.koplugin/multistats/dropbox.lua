@@ -14,6 +14,7 @@ local LIST_URL     = "https://api.dropboxapi.com/2/files/list_folder"
 local CONTINUE_URL = "https://api.dropboxapi.com/2/files/list_folder/continue"
 local DOWNLOAD_URL = "https://content.dropboxapi.com/2/files/download"
 local UPLOAD_URL   = "https://content.dropboxapi.com/2/files/upload"
+local DELETE_URL   = "https://api.dropboxapi.com/2/files/delete_v2"
 
 --- @param o table {app_key, app_secret, refresh_token, request, json, base64}
 function Dropbox.new(o)
@@ -26,6 +27,11 @@ function Dropbox.new(o)
         base64 = o.base64,
         access_token = nil,
     }, Dropbox)
+end
+
+-- Dropbox puts the error kind in error_summary, e.g. "path/conflict/file/..".
+local function errorSummary(body)
+    return type(body) == "string" and body:match('"error_summary"%s*:%s*"([^"]*)"') or ""
 end
 
 local function urlencode(s)
@@ -74,7 +80,8 @@ function Dropbox:_call(req)
         req.headers["Authorization"] = "Bearer " .. self.access_token
         local code, resp = self.request(req)
         if not code then return nil, "offline" end
-        if code == 401 and attempt == 1 then
+        if code == 401 then
+            if attempt == 2 then return nil, "auth" end
             self.access_token = nil
             local ok, err = self:refresh()
             if not ok then return nil, err end
@@ -121,7 +128,7 @@ function Dropbox:download(name)
     }
     if not code then return nil, resp end
     if code == 200 then return resp or "" end
-    if code == 409 then return nil, "not_found" end
+    if code == 409 and errorSummary(resp):match("not_found") then return nil, "not_found" end
     return nil, "http_" .. tostring(code)
 end
 
@@ -139,7 +146,24 @@ function Dropbox:upload(name, body, mode)
     }
     if not code then return nil, resp end
     if code == 200 then return true end
-    if code == 409 then return nil, "conflict" end
+    if code == 409 then
+        local summary = errorSummary(resp)
+        if summary:match("^path/conflict") then return nil, "conflict" end
+        return nil, "dropbox_" .. (summary:match("^[%w_/]+") or "409")
+    end
+    return nil, "http_" .. tostring(code)
+end
+
+--- Deletes a file; a missing file counts as success.
+function Dropbox:delete(name)
+    local code, resp = self:_call{
+        url = DELETE_URL, method = "POST",
+        headers = { ["Content-Type"] = "application/json" },
+        body = self.json.encode({ path = "/" .. name }),
+    }
+    if not code then return nil, resp end
+    if code == 200 then return true end
+    if code == 409 and errorSummary(resp):match("not_found") then return true end
     return nil, "http_" .. tostring(code)
 end
 

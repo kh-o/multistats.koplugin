@@ -14,6 +14,7 @@ local Summary = require("multistats/summary")
 
 local Sync = {
     AUTO_INTERVAL_SEC = 15 * 60,
+    MAX_FRIENDS = 20,
 }
 Sync.__index = Sync
 
@@ -84,15 +85,26 @@ function Sync:run()
     if not claimed then self.store:set("claimed", true) end
     self.store:set("auth_error", nil)
 
+    -- after a rename, remove the file published under the old name
+    local old_id = self.store:get("old_id")
+    if type(old_id) == "string" and old_id ~= id then
+        if dbx:delete(old_id .. ".json") then self.store:set("old_id", nil) end
+    elseif old_id then
+        self.store:set("old_id", nil)
+    end
+
     local names, lerr = dbx:list()
     if not names then return fail(self, lerr) end
 
     self.fs.mkdir(self.cache_dir)
     local friends = {}
+    local skip = self.store:get("old_id")
     for _, fname in ipairs(names) do
         local fid = fname:lower():gsub("%.json$", "")
-        if fid ~= id then
-            local raw = dbx:download(fname)
+        if fid ~= id and fid ~= skip and #friends < Sync.MAX_FRIENDS then
+            local raw, derr = dbx:download(fname)
+            -- a dead connection: stop here instead of timing out once per file
+            if derr == "offline" then return fail(self, derr) end
             if raw then
                 local okd, t = pcall(self.json.decode, raw)
                 if okd and Summary.isValid(t) and t.id == fid then
@@ -118,15 +130,16 @@ function Sync:loadCached()
         local raw = self.fs.read(self:cachePath(fid))
         if raw then
             local ok, t = pcall(self.json.decode, raw)
-            if ok and Summary.isValid(t) then out[#out + 1] = t end
+            local clean = ok and Summary.normalize(t)
+            if clean then out[#out + 1] = clean end
         end
     end
-    table.sort(out, function(a, b) return (a.name or a.id):lower() < (b.name or b.id):lower() end)
+    table.sort(out, function(a, b) return a.name:lower() < b.name:lower() end)
     return out
 end
 
 --- Imports the setup file if present. Deletes it only after a verified save.
--- @treturn string|nil "imported" | "invalid" | nil (no file)
+-- @treturn string|nil "imported" | "not_removed" | "invalid" | nil (no file)
 function Sync:importSetup(path, parse)
     local raw = self.fs.read(path)
     if not raw then return nil end
@@ -138,8 +151,8 @@ function Sync:importSetup(path, parse)
     -- re-read from disk when the store supports it, so we know the flush landed
     local saved = self.store.reread and self.store:reread("dropbox") or self.store:get("dropbox")
     if type(saved) == "table" and saved.refresh_token == creds.refresh_token then
-        self.fs.remove(path)
-        return "imported"
+        if self.fs.remove(path) then return "imported" end
+        return "not_removed"
     end
     return "invalid"
 end

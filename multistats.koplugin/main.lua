@@ -39,6 +39,11 @@ local MultiStats = WidgetContainer:extend{
     is_doc_only = false,
 }
 
+-- KOReader creates a new plugin instance for every FileManager / ReaderUI.
+-- Settings, sync state and the open view are shared across instances through
+-- this module-level table, so instances never hold stale copies.
+local shared = {}
+
 -- Adapters ------------------------------------------------------------------
 
 local function fileExists(path)
@@ -100,7 +105,7 @@ local function httpRequest(req)
             method = req.method or "GET",
             headers = headers,
             source = body and ltn12.source.string(body) or nil,
-            sink = ltn12.sink.table(sink),
+            sink = socketutil.table_sink(sink), -- enforces the total timeout
         })
     end)
     socketutil:reset_timeout()
@@ -113,20 +118,23 @@ end
 
 -- Plugin ----------------------------------------------------------------------
 
-function MultiStats:init()
+local function getShared()
+    if shared.sync then return shared end
     local settings_dir = DataStorage:getSettingsDir()
-    self.json = require("dkjson")
-    self.store = makeStore(settings_dir .. "/multistats.lua")
-    self.sync = Sync.new{
-        store = self.store,
+    local json = require("dkjson")
+    shared.json = json
+    shared.settings_path = settings_dir .. "/multistats.lua"
+    shared.store = makeStore(shared.settings_path)
+    shared.sync = Sync.new{
+        store = shared.store,
         fs = makeFs(),
-        json = self.json,
+        json = json,
         cache_dir = settings_dir .. "/multistats",
         version = VERSION,
         dropbox = function(creds)
             return Dropbox.new{
                 app_key = creds.app_key, app_secret = creds.app_secret, refresh_token = creds.refresh_token,
-                request = httpRequest, json = self.json, base64 = require("ffi/sha2").bin_to_base64,
+                request = httpRequest, json = json, base64 = require("ffi/sha2").bin_to_base64,
             }
         end,
         stats = function()
@@ -136,14 +144,29 @@ function MultiStats:init()
         clock = os.time,
         tz = Dates.tzOffsetMin,
     }
-    self:importSetupFile()
+    return shared
+end
+
+function MultiStats:init()
+    local sh = getShared()
+    self.store = sh.store
+    self.sync = sh.sync
+    if not sh.setup_checked then
+        sh.setup_checked = true -- once per KOReader run, not per book opened
+        self:importSetupFile()
+    end
     self.ui.menu:registerToMainMenu(self)
 end
 
 function MultiStats:importSetupFile()
     local path = DataStorage:getDataDir() .. "/" .. SETUP_FILE
     local result = self.sync:importSetup(path, Text.parseSetup)
-    if result == "imported" then
+    if result == "not_removed" then
+        UIManager:show(InfoMessage:new{
+            text = T(_("Multi stats: Dropbox is set up, but %1 couldn't be deleted. Please delete it from the koreader folder."),
+                SETUP_FILE),
+        })
+    elseif result == "imported" then
         logger.info("MultiStats: imported Dropbox setup file")
         UIManager:show(InfoMessage:new{
             text = _("Multi stats: Dropbox is set up. The setup file was deleted from the device."),
@@ -243,7 +266,11 @@ function MultiStats:askName(done)
                     local old_id = self.store:get("id")
                     self.store:set("name", name)
                     self.store:set("id", id)
-                    if old_id ~= id then self.store:set("claimed", nil) end
+                    if old_id ~= id then
+                        -- the next sync removes the file published under the old name
+                        if old_id and self.store:get("claimed") then self.store:set("old_id", old_id) end
+                        self.store:set("claimed", nil)
+                    end
                     self.store:flush()
                     if done then done() end
                 end,
@@ -275,6 +302,8 @@ function MultiStats:dropboxMenu(done)
                         self.store:set("dropbox", nil)
                         self.store:set("auth_error", nil)
                         self.store:flush()
+                        -- LuaSettings keeps a .old backup that would still hold the secrets
+                        os.remove(shared.settings_path .. ".old")
                         if done then done() end
                     end,
                 })
@@ -363,20 +392,24 @@ end
 
 function MultiStats:resolveNameTaken(after)
     local id = self.store:get("id")
-    UIManager:show(ConfirmBox:new{
-        text = T(_("Someone already shares stats as \"%1\" in this Dropbox folder.\n\nIf that's you from an earlier install, choose \"That's me\". Otherwise pick another name."),
+    local dialog
+    dialog = ButtonDialog:new{
+        title = T(_("Someone already shares stats as \"%1\" in this Dropbox folder.\n\nIf that's you from an earlier install, choose \"That's me\". Otherwise pick another name."),
             id),
-        ok_text = _("That's me"),
-        cancel_text = _("Change name"),
-        ok_callback = function()
-            self.store:set("claimed", true)
-            self.store:flush()
-            self:syncNow(after)
-        end,
-        cancel_callback = function()
-            self:askName(function() self:syncNow(after) end)
-        end,
-    })
+        buttons = { {
+            { text = _("Change name"), callback = function()
+                UIManager:close(dialog)
+                self:askName(function() self:syncNow(after) end)
+            end },
+            { text = _("That's me"), callback = function()
+                UIManager:close(dialog)
+                self.store:set("claimed", true)
+                self.store:flush()
+                self:syncNow(after)
+            end },
+        } },
+    }
+    UIManager:show(dialog)
 end
 
 function MultiStats:autoSync()
@@ -384,17 +417,28 @@ function MultiStats:autoSync()
     if not NetworkMgr:isConnected() then return end
     local now = os.time()
     if not self.sync:shouldAuto(now) then return end
+    local before = self:currentStamp()
     local result = self.sync:run()
     logger.info("MultiStats: auto sync", result.ok and "ok" or result.err)
-    if result.ok and self.view then self:refreshView() end
+    if result.ok and shared.view and self:currentStamp() ~= before then self:refreshView() end
+end
+
+-- Identifies what the open view shows, to skip needless redraws after a sync.
+function MultiStats:currentStamp()
+    local cur = shared.current
+    if not cur or cur.kind ~= "friend" then return nil end
+    local parts = {}
+    for _, f in ipairs(self.sync:loadCached()) do parts[#parts + 1] = f.id .. ":" .. tostring(f.generated_at) end
+    return table.concat(parts, ",")
 end
 
 function MultiStats:scheduleAuto(delay)
-    if not self._auto_fn then
-        self._auto_fn = function() self:autoSync() end
+    if shared.auto_fn then UIManager:unschedule(shared.auto_fn) end
+    shared.auto_fn = function()
+        shared.auto_fn = nil
+        self:autoSync()
     end
-    UIManager:unschedule(self._auto_fn)
-    UIManager:scheduleIn(delay, self._auto_fn)
+    UIManager:scheduleIn(delay, shared.auto_fn)
 end
 
 -- After a book closes the statistics plugin saves its session; we only sync
@@ -425,7 +469,7 @@ end
 
 function MultiStats:openView(opts)
     local Insights = require("multistats/ui/insights")
-    if self.view then UIManager:close(self.view) end
+    if shared.view then UIManager:close(shared.view) end
     opts.now = os.time()
     opts.on_menu = function() self:viewMenu() end
     if self.store:get("auth_error") then
@@ -434,10 +478,10 @@ function MultiStats:openView(opts)
     local view = Insights:new(opts)
     local orig_close = view.onClose
     view.onClose = function(v)
-        if self.view == v then self.view = nil end
+        if shared.view == v then shared.view = nil end
         return orig_close(v)
     end
-    self.view = view
+    shared.view = view
     UIManager:show(view)
 end
 
@@ -447,7 +491,7 @@ local function subtitleFor(summary)
 end
 
 function MultiStats:showFriend(summary)
-    self.current = { kind = "friend", id = summary.id }
+    shared.current = { kind = "friend", id = summary.id }
     self.store:set("last_friend", summary.id)
     self:openView{
         summary = summary,
@@ -459,7 +503,7 @@ end
 function MultiStats:showFriends()
     local friends = self.sync:loadCached()
     if #friends == 0 then
-        self.current = { kind = "friend" }
+        shared.current = { kind = "friend" }
         self:openView{ message = self:friendsMessage(), title = _("Multi stats") }
         if self.sync:creds() and self.sync:identity() and NetworkMgr:isConnected() then
             UIManager:scheduleIn(1, function() self:autoSync() end)
@@ -477,7 +521,7 @@ function MultiStats:showFriends()
 end
 
 function MultiStats:showMine()
-    self.current = { kind = "mine" }
+    shared.current = { kind = "mine" }
     local _id, name = self.sync:identity()
     local mine = self.sync:buildMine(os.time())
     mine.name = name or _("Me")
@@ -489,11 +533,16 @@ function MultiStats:showMine()
     }
 end
 
+--- The open stats screen, if any (used by the dev harness).
+function MultiStats:getView()
+    return shared.view
+end
+
 function MultiStats:refreshView()
-    if not self.view or not self.current then return end
-    if self.current.kind == "mine" then return self:showMine() end
+    if not shared.view or not shared.current then return end
+    if shared.current.kind == "mine" then return self:showMine() end
     for _, f in ipairs(self.sync:loadCached()) do
-        if f.id == self.current.id then return self:showFriend(f) end
+        if f.id == shared.current.id then return self:showFriend(f) end
     end
     self:showFriends()
 end
@@ -504,7 +553,7 @@ function MultiStats:viewMenu()
         buttons[#buttons + 1] = { {
             text = f.name or f.id,
             callback = function()
-                UIManager:close(self.menu_dialog)
+                UIManager:close(shared.menu_dialog)
                 self:showFriend(f)
             end,
         } }
@@ -512,19 +561,19 @@ function MultiStats:viewMenu()
     buttons[#buttons + 1] = { {
         text = _("My shared stats"),
         callback = function()
-            UIManager:close(self.menu_dialog)
+            UIManager:close(shared.menu_dialog)
             self:showMine()
         end,
     } }
     buttons[#buttons + 1] = { {
         text = _("Sync now"),
         callback = function()
-            UIManager:close(self.menu_dialog)
+            UIManager:close(shared.menu_dialog)
             self:syncNow(function() self:refreshView() end)
         end,
     } }
-    self.menu_dialog = ButtonDialog:new{ title = _("Multi stats"), buttons = buttons }
-    UIManager:show(self.menu_dialog)
+    shared.menu_dialog = ButtonDialog:new{ title = _("Multi stats"), buttons = buttons }
+    UIManager:show(shared.menu_dialog)
 end
 
 return MultiStats
