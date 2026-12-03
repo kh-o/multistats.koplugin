@@ -2,13 +2,10 @@
 
 Share a summary of your KOReader reading statistics with a friend, and see theirs on your own Kindle. Both of you sync through one private Dropbox app folder. Nothing else is involved: no server, no account system.
 
-What your friend sees:
+What your friend sees, on two pages:
 
-- **At a glance:** reading time today and this week (compared with last week), and your current streak
-- **Last 7 days:** a bar chart, plus your daily average over 30 days
-- **Currently reading:** books opened in the last 14 days, with progress bars
-- **All time:** total reading time and number of books
-- **All books:** each book with its progress and time spent
+1. **At a glance** (reading time today and this week, compared with last week, and your current streak), **Last 7 days** (a bar chart, plus your daily average over 30 days) and **Currently reading** (up to 3 books opened in the last 14 days, with progress bars)
+2. **All time** (total reading time and number of books started) and **More books** (your other books, most recent first, as many as fit on the page)
 
 ## How it works
 
