@@ -7,7 +7,7 @@ local Dates = require("multistats/dates")
 
 local View = {
     READING_WINDOW_SEC = 14 * 86400,
-    MAX_READING = 4,
+    MAX_READING = 3,
 }
 
 function View.derive(s, now)
