@@ -27,11 +27,12 @@ local T = require("ffi/util").template
 
 local Dates = require("multistats/dates")
 local Dropbox = require("multistats/dropbox")
+local Guard = require("multistats/guard")
 local StatsDB = require("multistats/statsdb")
 local Sync = require("multistats/sync")
 local Text = require("multistats/text")
 
-local VERSION = "0.1.0"
+local VERSION = "0.1.1"
 local SETUP_FILE = "multistats-setup.txt"
 
 local MultiStats = WidgetContainer:extend{
@@ -43,6 +44,23 @@ local MultiStats = WidgetContainer:extend{
 -- Settings, sync state and the open view are shared across instances through
 -- this module-level table, so instances never hold stale copies.
 local shared = {}
+
+-- Errors in callbacks, scheduled jobs and painting are not sandboxed by
+-- KOReader; these route them to the log (and a short notice) instead.
+local function logError(label, err)
+    logger.warn("MultiStats: error in", label, err)
+end
+
+local function showError(label, err)
+    logError(label, err)
+    UIManager:show(InfoMessage:new{
+        text = _("Multi stats ran into a problem and stopped that action. The rest of KOReader is unaffected."),
+    })
+end
+
+local function guarded(label, fn) return Guard.wrap(label, fn, showError) end
+local function quiet(label, fn) return Guard.wrap(label, fn, logError) end
+local function safeButtons(rows) return Guard.wrapItems(rows, "dialog", showError) end
 
 -- Adapters ------------------------------------------------------------------
 
@@ -84,6 +102,11 @@ local function makeStore(path)
         end,
         flush = function() settings:flush() end,
         reread = function(_, k) return LuaSettings:open(path):readSetting(k) end,
+        wipe = function()
+            os.remove(path)
+            os.remove(path .. ".old")
+            settings = LuaSettings:open(path)
+        end,
     }
 end
 
@@ -151,6 +174,8 @@ function MultiStats:init()
     local sh = getShared()
     self.store = sh.store
     self.sync = sh.sync
+    -- lets Plugin Manager's "delete settings" remove our settings file
+    self.settings_file = sh.settings_path
     if not sh.setup_checked then
         sh.setup_checked = true -- once per KOReader run, not per book opened
         self:importSetupFile()
@@ -188,7 +213,7 @@ function MultiStats:addToMainMenu(menu_items)
     menu_items.multistats = {
         text = _("Multi stats"),
         sorting_hint = "tools",
-        sub_item_table = {
+        sub_item_table = Guard.wrapItems({
             {
                 text = _("View friends' stats"),
                 callback = function() self:showFriends() end,
@@ -238,7 +263,7 @@ function MultiStats:addToMainMenu(menu_items)
                 end,
                 enabled_func = function() return false end,
             },
-        },
+        }, "menu", showError),
     }
 end
 
@@ -251,7 +276,7 @@ function MultiStats:askName(done)
         title = _("Your name"),
         description = _("Shown to your friends. Letters and numbers work best."),
         input = current or "",
-        buttons = { {
+        buttons = safeButtons{ {
             { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
             {
                 text = _("Save"), is_enter_default = true,
@@ -288,7 +313,7 @@ function MultiStats:dropboxMenu(done)
     dialog = ButtonDialog:new{
         title = T(_("Copy %1 into the koreader folder over USB and restart KOReader, or enter the values by hand."),
             SETUP_FILE),
-        buttons = {
+        buttons = safeButtons{
             { { text = _("Enter values by hand"), callback = function()
                 UIManager:close(dialog)
                 self:enterCredentials(done)
@@ -298,14 +323,14 @@ function MultiStats:dropboxMenu(done)
                 UIManager:show(ConfirmBox:new{
                     text = _("Remove the Dropbox credentials from this device?"),
                     ok_text = _("Remove"),
-                    ok_callback = function()
+                    ok_callback = guarded("forget", function()
                         self.store:set("dropbox", nil)
                         self.store:set("auth_error", nil)
                         self.store:flush()
                         -- LuaSettings keeps a .old backup that would still hold the secrets
                         os.remove(shared.settings_path .. ".old")
                         if done then done() end
-                    end,
+                    end),
                 })
             end } },
         },
@@ -323,7 +348,7 @@ function MultiStats:enterCredentials(done)
             { description = _("App secret"), text = c.app_secret or "", hint = "app_secret" },
             { description = _("Refresh token"), text = c.refresh_token or "", hint = "refresh_token" },
         },
-        buttons = { {
+        buttons = safeButtons{ {
             { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
             { text = _("Save"), callback = function()
                 local f = dialog:getFields()
@@ -364,7 +389,7 @@ function MultiStats:syncNow(after)
         self:askName(function() self:syncNow(after) end)
         return
     end
-    NetworkMgr:runWhenOnline(function()
+    NetworkMgr:runWhenOnline(guarded("sync", function()
         local msg = InfoMessage:new{ text = _("Syncing reading stats…"), dismissable = false }
         UIManager:show(msg)
         UIManager:forceRePaint()
@@ -387,7 +412,7 @@ function MultiStats:syncNow(after)
                 text = ERRORS[result.err] or T(_("Sync failed (%1)."), tostring(result.err)),
             })
         end
-    end)
+    end))
 end
 
 function MultiStats:resolveNameTaken(after)
@@ -396,7 +421,7 @@ function MultiStats:resolveNameTaken(after)
     dialog = ButtonDialog:new{
         title = T(_("Someone already shares stats as \"%1\" in this Dropbox folder.\n\nIf that's you from an earlier install, choose \"That's me\". Otherwise pick another name."),
             id),
-        buttons = { {
+        buttons = safeButtons{ {
             { text = _("Change name"), callback = function()
                 UIManager:close(dialog)
                 self:askName(function() self:syncNow(after) end)
@@ -434,10 +459,10 @@ end
 
 function MultiStats:scheduleAuto(delay)
     if shared.auto_fn then UIManager:unschedule(shared.auto_fn) end
-    shared.auto_fn = function()
+    shared.auto_fn = quiet("auto sync", function()
         shared.auto_fn = nil
         self:autoSync()
-    end
+    end)
     UIManager:scheduleIn(delay, shared.auto_fn)
 end
 
@@ -471,7 +496,7 @@ function MultiStats:openView(opts)
     local Insights = require("multistats/ui/insights")
     if shared.view then UIManager:close(shared.view) end
     opts.now = os.time()
-    opts.on_menu = function() self:viewMenu() end
+    opts.on_menu = guarded("view menu", function() self:viewMenu() end)
     if self.store:get("auth_error") then
         opts.banner = _("Dropbox needs reconnecting: see Multi stats → Dropbox")
     end
@@ -481,8 +506,38 @@ function MultiStats:openView(opts)
         if shared.view == v then shared.view = nil end
         return orig_close(v)
     end
+    self:guardView(view)
     shared.view = view
     UIManager:show(view)
+end
+
+-- If drawing the screen or handling a tap on it fails, close it and say so
+-- rather than letting the error reach KOReader's event loop.
+function MultiStats:guardView(view)
+    local failed = false
+    local function fail(label, err)
+        if failed then return end
+        failed = true
+        logError(label, err)
+        UIManager:nextTick(function()
+            if shared.view == view then shared.view = nil end
+            UIManager:close(view)
+            showError("view", "closed after error")
+        end)
+    end
+    local orig_paint, orig_event = view.paintTo, view.handleEvent
+    view.paintTo = function(v, ...)
+        if failed then return end
+        local ok, err = pcall(orig_paint, v, ...)
+        if not ok then fail("paint", err) end
+    end
+    view.handleEvent = function(v, ev)
+        if failed then return true end
+        local ok, res = pcall(orig_event, v, ev)
+        if ok then return res end
+        fail("event", res)
+        return true
+    end
 end
 
 local function subtitleFor(summary)
@@ -506,7 +561,7 @@ function MultiStats:showFriends()
         shared.current = { kind = "friend" }
         self:openView{ message = self:friendsMessage(), title = _("Multi stats") }
         if self.sync:creds() and self.sync:identity() and NetworkMgr:isConnected() then
-            UIManager:scheduleIn(1, function() self:autoSync() end)
+            UIManager:scheduleIn(1, quiet("auto sync", function() self:autoSync() end))
         end
         return
     end
@@ -517,7 +572,7 @@ function MultiStats:showFriends()
     end
     self:showFriend(pick)
     -- freshen in the background if Wi-Fi is already on (throttled, silent)
-    UIManager:scheduleIn(1, function() self:autoSync() end)
+    UIManager:scheduleIn(1, quiet("auto sync", function() self:autoSync() end))
 end
 
 function MultiStats:showMine()
@@ -531,6 +586,20 @@ function MultiStats:showMine()
         title = T(_("%1 (you)"), mine.name),
         subtitle = _("What your friends see"),
     }
+end
+
+--- Plugin Manager's "delete settings": also clears cached friend stats. KOReader
+--- removes settings_file itself afterwards; wiping the store here keeps a later
+--- save from writing the old values back.
+function MultiStats:deletePluginSettings()
+    local dir = self.sync.cache_dir
+    if lfs.attributes(dir, "mode") == "directory" then
+        for f in lfs.dir(dir) do
+            if f:match("%.json$") or f:match("%.tmp$") then os.remove(dir .. "/" .. f) end
+        end
+        os.remove(dir)
+    end
+    self.store:wipe()
 end
 
 --- The open stats screen, if any (used by the dev harness).
@@ -572,7 +641,7 @@ function MultiStats:viewMenu()
             self:syncNow(function() self:refreshView() end)
         end,
     } }
-    shared.menu_dialog = ButtonDialog:new{ title = _("Multi stats"), buttons = buttons }
+    shared.menu_dialog = ButtonDialog:new{ title = _("Multi stats"), buttons = safeButtons(buttons) }
     UIManager:show(shared.menu_dialog)
 end
 
