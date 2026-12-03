@@ -116,6 +116,12 @@ function Sync:run()
         end
     end
     table.sort(friends)
+    -- friends whose file is gone from Dropbox: drop their cached copy too
+    local keep = {}
+    for _, fid in ipairs(friends) do keep[fid] = true end
+    for _, fid in ipairs(self.store:get("friends") or {}) do
+        if not keep[fid] then self.fs.remove(self:cachePath(fid)) end
+    end
     self.store:set("friends", friends)
     self.store:set("last_sync", now)
     self.store:set("last_error", nil)

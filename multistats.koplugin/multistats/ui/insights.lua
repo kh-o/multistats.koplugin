@@ -226,51 +226,66 @@ end
 
 -- Pages -------------------------------------------------------------------
 
-function Insights:blocks()
+--- The screen is two fixed pages. Page 1: At a glance, Last 7 days and up to
+--- 3 books currently being read. Page 2: All time and as many of the other
+--- books as fit. Book lists are { list = true, ... } and are filled to fit
+--- by buildPages; everything else is a widget.
+function Insights:pageSpecs()
     if self.message or not self.summary then
-        return { CenterContainer:new{
+        return { { CenterContainer:new{
             dimen = Geom:new{ w = self.inner_w, h = s(300) },
             TextBoxWidget:new{
                 text = self.message or _("Nothing to show yet."),
                 face = self.f_body, width = self.inner_w, alignment = "center",
             },
-        } }
+        } } }
     end
     local v = View.derive(self.summary, self.now or os.time())
-    local blocks = {}
+    local text_w = self.inner_w - 2 * (self.card_pad + self.border)
 
     local week_sub
     if v.prev_week_sec > 0 or v.week_sec > 0 then
         week_sub = T(_("Last week: %1"), Text.duration(v.prev_week_sec))
     end
-    blocks[#blocks + 1] = self:section(_("At a glance"), self:tiles{
+    local glance = self:section(_("At a glance"), self:tiles{
         { label = _("Today"), value = Text.duration(v.today_sec) },
         { label = _("This week"), value = Text.duration(v.week_sec), sub = week_sub },
         { label = _("Streak"), value = T(v.streak_days == 1 and _("%1 day") or _("%1 days"), v.streak_days) },
     })
 
-    local chart = VerticalGroup:new{ align = "left",
+    local chart = self:section(_("Last 7 days"), self:card(VerticalGroup:new{ align = "left",
         self:barChart(v.last7),
         VerticalSpan:new{ width = s(8) },
         self:text(T(_("%1 a day on average · %2 of the last 30 days"), Text.duration(v.avg30_sec), v.active30),
-            self.f_small, self.inner_w - 2 * (self.card_pad + self.border), { color = GRAY_TEXT }),
-    }
-    blocks[#blocks + 1] = self:section(_("Last 7 days"), self:card(chart))
+            self.f_small, text_w, { color = GRAY_TEXT }),
+    }))
 
+    local reading
     if #v.reading > 0 then
-        blocks[#blocks + 1] = { list = true, books = v.reading, show_bar = true,
-            title = _("Currently reading"), cont_title = _("Currently reading (continued)") }
+        reading = { list = true, books = v.reading, show_bar = true, max = View.MAX_READING,
+            title = _("Currently reading") }
+    else
+        reading = self:section(_("Currently reading"), self:card(
+            self:text(_("No books read in the last two weeks."), self.f_body, text_w, { color = GRAY_TEXT }), self.inner_w))
     end
 
-    blocks[#blocks + 1] = self:section(_("All time"), self:tiles{
+    local all_time = self:section(_("All time"), self:tiles{
         { label = _("Reading time"), value = Text.duration(v.all_time_sec) },
         { label = _("Books"), value = tostring(v.book_count) },
     })
 
-    -- Book lists are split across pages by buildPages.
-    blocks[#blocks + 1] = { list = true, books = v.books, show_bar = false,
-        title = T(_("All books (%1)"), #v.books), cont_title = _("All books (continued)") }
-    return blocks
+    -- books already listed under Currently reading aren't repeated
+    local shown, others = {}, {}
+    for _, b in ipairs(v.reading) do shown[b] = true end
+    for _, b in ipairs(v.books) do
+        if not shown[b] then others[#others + 1] = b end
+    end
+
+    local page2 = { all_time }
+    if #others > 0 then
+        page2[2] = { list = true, books = others, show_bar = false, title = _("More books") }
+    end
+    return { { glance, chart, reading }, page2 }
 end
 
 function Insights:buildPages()
@@ -287,46 +302,39 @@ function Insights:buildPages()
         banner_h = self.banner_widget:getSize().h
     end
     local avail = self.height - self.title_bar:getHeight() - footer_h - banner_h
-    -- Measure every block (book lists row by row), plan the pages, then
-    -- assemble each page from the measured widgets.
-    local blocks = self:blocks()
     local row_w = self.inner_w - 2 * (self.card_pad + self.border)
     local sep_h = self:separator(row_w):getSize().h
-    local sizes = {}
-    for i, b in ipairs(blocks) do
-        if b.list then
-            b.rows = {}
-            local hs = {}
-            for k, book in ipairs(b.books) do
-                b.rows[k] = self:bookRow(book, row_w, b.show_bar)
-                hs[k] = b.rows[k]:getSize().h
-            end
-            sizes[i] = {
-                head = self:section(b.title, self:card(VerticalGroup:new{})):getSize().h,
-                cont_head = self:section(b.cont_title, self:card(VerticalGroup:new{})):getSize().h,
-                sep = sep_h, rows = hs,
-            }
-        else
-            sizes[i] = { h = b:getSize().h }
-        end
-    end
+
     self.pages = {}
-    for _, entries in ipairs(Layout.plan(sizes, avail)) do
-        local page = VerticalGroup:new{ align = "left" }
-        for _, e in ipairs(entries) do
-            local b = blocks[e.block]
-            if e.from then
-                local g = VerticalGroup:new{ align = "left" }
-                for k = e.from, e.to do
-                    if k > e.from then g[#g + 1] = self:separator(row_w) end
-                    g[#g + 1] = b.rows[k]
+    for _, spec in ipairs(self:pageSpecs()) do
+        local page, used = VerticalGroup:new{ align = "left" }, 0
+        for _, b in ipairs(spec) do
+            if b.list then
+                -- build rows only as far as they fit on this page
+                local rows = {}
+                local head = self:section(b.title, self:card(VerticalGroup:new{})):getSize().h
+                local n = Layout.fit(avail - used, head, sep_h, function(k)
+                    local book = b.books[k]
+                    if not book then return nil end
+                    rows[k] = rows[k] or self:bookRow(book, row_w, b.show_bar)
+                    return rows[k]:getSize().h
+                end, b.max)
+                if n > 0 then
+                    local g = VerticalGroup:new{ align = "left" }
+                    for k = 1, n do
+                        if k > 1 then g[#g + 1] = self:separator(row_w) end
+                        g[#g + 1] = rows[k]
+                    end
+                    local w = self:section(b.title, self:card(g))
+                    page[#page + 1] = w
+                    used = used + w:getSize().h
                 end
-                page[#page + 1] = self:section(e.cont and b.cont_title or b.title, self:card(g))
             else
                 page[#page + 1] = b
+                used = used + b:getSize().h
             end
         end
-        self.pages[#self.pages + 1] = page
+        if #page > 0 then self.pages[#self.pages + 1] = page end
     end
     self.content_h = avail
     self.footer_h = footer_h
