@@ -230,6 +230,22 @@ describe("sync", function()
         assert.equal("Sam", cached[1].name)
     end)
 
+    it("drops a friend whose file was removed from Dropbox, cache included", function()
+        local srv = fakeServer()
+        srv.files["sam.json"] = friendFile("sam", "Sam")
+        srv.files["demo-friend.json"] = friendFile("demo-friend", "Demo friend")
+        local store = memStore({ dropbox = CREDS, id = "alex", name = "Alex" })
+        local s = newSync(srv, store)
+        assert.equal(2, s:run().friends)
+        assert.truthy(s.fs.files["/cache/demo-friend.json"])
+        srv.files["demo-friend.json"] = nil
+        s.clock = function() return NOW + 3600 end
+        assert.equal(1, s:run().friends)
+        assert.is_nil(s.fs.files["/cache/demo-friend.json"])
+        assert.truthy(s.fs.files["/cache/sam.json"])
+        assert.same({ "sam" }, store.data.friends)
+    end)
+
     it("refuses a name someone else already uses", function()
         local srv = fakeServer()
         srv.files["alex.json"] = friendFile("alex", "Other Alex")
