@@ -32,7 +32,7 @@ local StatsDB = require("multistats/statsdb")
 local Sync = require("multistats/sync")
 local Text = require("multistats/text")
 
-local VERSION = "0.1.2"
+local VERSION = "0.1.3"
 local SETUP_FILE = "multistats-setup.txt"
 
 local MultiStats = WidgetContainer:extend{
