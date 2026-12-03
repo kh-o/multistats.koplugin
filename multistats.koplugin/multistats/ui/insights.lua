@@ -26,6 +26,7 @@ local TitleBar = require("ui/widget/titlebar")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
+local Layout = require("multistats/layout")
 local Text = require("multistats/text")
 local View = require("multistats/view")
 local _ = require("gettext")
@@ -223,16 +224,6 @@ function Insights:separator(w)
     }
 end
 
-function Insights:bookList(books, show_bar)
-    local w = self.inner_w - 2 * (self.card_pad + self.border)
-    local g = VerticalGroup:new{ align = "left" }
-    for i, b in ipairs(books) do
-        if i > 1 then g[#g + 1] = self:separator(w) end
-        g[#g + 1] = self:bookRow(b, w, show_bar)
-    end
-    return self:card(g)
-end
-
 -- Pages -------------------------------------------------------------------
 
 function Insights:blocks()
@@ -267,7 +258,8 @@ function Insights:blocks()
     blocks[#blocks + 1] = self:section(_("Last 7 days"), self:card(chart))
 
     if #v.reading > 0 then
-        blocks[#blocks + 1] = self:section(_("Currently reading"), self:bookList(v.reading, true))
+        blocks[#blocks + 1] = { list = true, books = v.reading, show_bar = true,
+            title = _("Currently reading"), cont_title = _("Currently reading (continued)") }
     end
 
     blocks[#blocks + 1] = self:section(_("All time"), self:tiles{
@@ -275,14 +267,9 @@ function Insights:blocks()
         { label = _("Books"), value = tostring(v.book_count) },
     })
 
-    -- All books, split into chunks so they paginate.
-    local CHUNK = 6
-    for i = 1, #v.books, CHUNK do
-        local chunk = {}
-        for j = i, math.min(#v.books, i + CHUNK - 1) do chunk[#chunk + 1] = v.books[j] end
-        local title = i == 1 and T(_("All books (%1)"), #v.books) or _("All books (continued)")
-        blocks[#blocks + 1] = self:section(title, self:bookList(chunk, false))
-    end
+    -- Book lists are split across pages by buildPages.
+    blocks[#blocks + 1] = { list = true, books = v.books, show_bar = false,
+        title = T(_("All books (%1)"), #v.books), cont_title = _("All books (continued)") }
     return blocks
 end
 
@@ -300,17 +287,46 @@ function Insights:buildPages()
         banner_h = self.banner_widget:getSize().h
     end
     local avail = self.height - self.title_bar:getHeight() - footer_h - banner_h
-    self.pages = {}
-    local page, used = nil, 0
-    for _, b in ipairs(self:blocks()) do
-        local h = b:getSize().h
-        if not page or (used + h > avail and used > 0) then
-            page = VerticalGroup:new{ align = "left" }
-            self.pages[#self.pages + 1] = page
-            used = 0
+    -- Measure every block (book lists row by row), plan the pages, then
+    -- assemble each page from the measured widgets.
+    local blocks = self:blocks()
+    local row_w = self.inner_w - 2 * (self.card_pad + self.border)
+    local sep_h = self:separator(row_w):getSize().h
+    local sizes = {}
+    for i, b in ipairs(blocks) do
+        if b.list then
+            b.rows = {}
+            local hs = {}
+            for k, book in ipairs(b.books) do
+                b.rows[k] = self:bookRow(book, row_w, b.show_bar)
+                hs[k] = b.rows[k]:getSize().h
+            end
+            sizes[i] = {
+                head = self:section(b.title, self:card(VerticalGroup:new{})):getSize().h,
+                cont_head = self:section(b.cont_title, self:card(VerticalGroup:new{})):getSize().h,
+                sep = sep_h, rows = hs,
+            }
+        else
+            sizes[i] = { h = b:getSize().h }
         end
-        page[#page + 1] = b
-        used = used + h
+    end
+    self.pages = {}
+    for _, entries in ipairs(Layout.plan(sizes, avail)) do
+        local page = VerticalGroup:new{ align = "left" }
+        for _, e in ipairs(entries) do
+            local b = blocks[e.block]
+            if e.from then
+                local g = VerticalGroup:new{ align = "left" }
+                for k = e.from, e.to do
+                    if k > e.from then g[#g + 1] = self:separator(row_w) end
+                    g[#g + 1] = b.rows[k]
+                end
+                page[#page + 1] = self:section(e.cont and b.cont_title or b.title, self:card(g))
+            else
+                page[#page + 1] = b
+            end
+        end
+        self.pages[#self.pages + 1] = page
     end
     self.content_h = avail
     self.footer_h = footer_h

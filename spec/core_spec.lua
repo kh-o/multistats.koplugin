@@ -135,6 +135,15 @@ describe("view.derive", function()
         assert.equal(4, v.active30)
     end)
 
+    it("lists at most 3 books as currently reading, most recent first", function()
+        local books = {}
+        for i = 1, 5 do books[i] = { title = "B" .. i, last_read = NOW - i * 3600 } end
+        local v = View.derive({ schema = 1, id = "x", generated_at = NOW, books = books }, NOW)
+        assert.equal(3, #v.reading)
+        assert.equal("B1", v.reading[1].title)
+        assert.equal("B3", v.reading[3].title)
+    end)
+
     it("rolls over: yesterday's summary shows 0 today and keeps the streak", function()
         local v = View.derive(base, NOW + 86400)
         assert.equal(0, v.today_sec)
