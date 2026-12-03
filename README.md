@@ -94,3 +94,7 @@ Pure logic (`dates`, `summary`, `view`, `text`, `dropbox`, `sync`) has no KORead
 1. Symlink the plugin into the emulator's `plugins/` folder.
 2. Build a fake stats database with `tools/make_fixture_db.py`.
 3. Drive it with `tools/emulator-patch.lua`, installed as a user patch. Set `MS_ACTION` to `mine`, `friends`, `sync` or `menu`, and `MS_SHOT` to the screenshot path prefix.
+
+## License
+
+AGPL-3.0, the same license as KOReader. See [LICENSE](LICENSE).
